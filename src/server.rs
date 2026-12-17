@@ -650,7 +650,8 @@ fn git_in(dir: Option<&Path>, args: &[&str]) -> Option<String> {
 }
 
 fn build_api_state(config: &ServerConfig) -> ApiState {
-    let plan_md = read_text(&config.plan_path);
+    let plan_read = fs::read_to_string(&config.plan_path);
+    let plan_md = plan_read.as_deref().unwrap_or("");
     let loadavg = fs::read_to_string("/proc/loadavg")
         .ok()
         .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
@@ -663,7 +664,16 @@ fn build_api_state(config: &ServerConfig) -> ApiState {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let built = build_plan_state(&plan_md, &config.title);
+    let mut built = build_plan_state(plan_md, &config.title);
+    if let Err(err) = &plan_read {
+        built.problems.insert(
+            0,
+            format!(
+                "PLAN FILE UNREADABLE: {}: {err}",
+                config.plan_path.display()
+            ),
+        );
+    }
     ApiState {
         now: now_ms(),
         title: built.title,
@@ -1517,5 +1527,26 @@ mod tests {
         assert!(!claude.exists());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn reports_missing_plan_file_as_problem() {
+        let dir = std::env::temp_dir().join(format!("dag-missing-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = build_api_state(&ServerConfig {
+            plan_path: dir.join("does-not-exist.md"),
+            repo_dir: None,
+            web_dir: None,
+            port: 0,
+            host: "127.0.0.1".into(),
+            title: String::new(),
+            cache_path: dir.join("cache.json"),
+        });
+        assert!(state
+            .problems
+            .iter()
+            .any(|p| p.starts_with("PLAN FILE UNREADABLE:")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
