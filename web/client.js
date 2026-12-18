@@ -1030,6 +1030,7 @@ function draw(l, s) {
 
   edgeLayer.replaceChildren();
   const stateOf = new Map(s.nodes.map((n) => [n.id, n.state]));
+  const edgeFrag = document.createDocumentFragment();
   for (const e of l.edges) {
     if (e.points.length < 2) continue;
     const path = svgEl("path", { d: smoothPath(e.points) });
@@ -1041,7 +1042,16 @@ function draw(l, s) {
     const pinned = Boolean(fromNode?.gate || toNode?.pinnedNeeds?.includes(e.from));
     path.setAttribute("class", `edge${met ? " met" : ""}${pinned ? " pinned" : ""}`);
     path.setAttribute("marker-end", met ? "url(#arrow-met)" : "url(#arrow-default)");
-    edgeLayer.append(path);
+    edgeFrag.append(path);
+  }
+  edgeLayer.append(edgeFrag);
+  const existingEmpty = stage.querySelector(".empty-dag-notice");
+  if (s.nodes.length === 0) {
+    if (!existingEmpty) {
+      stage.append(el("div", "empty-dag-notice", "No DAG items found in plan_dag.md yet — add rows under ## Items by level."));
+    }
+  } else if (existingEmpty) {
+    existingEmpty.remove();
   }
   applyHighlightAndFilters();
 }

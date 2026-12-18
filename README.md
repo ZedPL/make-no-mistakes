@@ -12,7 +12,7 @@ This example was rendered by the MNM DAG viewer from the live status markdown fi
 
 `make-no-mistakes` organizes large engineering efforts upfront across **three planning levels** before implementation starts — strictly nested architectural phases (`## Phases`), an audited goal-level milestone DAG (`## Items by level`), and fine-grained task/module sub-DAGs for **every** goal (`## Module sub-DAGs`, refined as code unfolds) — giving you real-time oversight as agents build, verify, and land each wave.
 
-This tool and methodology were created as the live engineering progress tracker for the development of the [Zed programming language](https://github.com/ZedPL/zedc), and are packaged here (`https://github.com/ZedPL/make-no-mistakes`) as a standalone, project-agnostic viewer and reusable LLM skill.
+This tool and methodology were created as the live engineering progress tracker for the development of the [Zed programming language](https://zedpl.org/) ([`ZedPL/zedc`](https://github.com/ZedPL/zedc)), and are packaged here (`https://github.com/ZedPL/make-no-mistakes`) as a standalone, project-agnostic viewer and reusable LLM skill.
 
 ---
 
