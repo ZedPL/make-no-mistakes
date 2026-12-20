@@ -1194,6 +1194,8 @@ pub struct TitleStatus {
     pub state: Option<NodeState>,
     pub owner: String,
     pub clean: String,
+    /// The `[owner]` that a Done/Verified title carries and `owner` drops.
+    pub dropped_owner: String,
 }
 
 pub fn parse_title_status(title: &str) -> TitleStatus {
@@ -1213,21 +1215,23 @@ pub fn parse_title_status(title: &str) -> TitleStatus {
                     state: Some(state),
                     owner: String::new(),
                     clean: after_colon.trim().to_string(),
+                    dropped_owner: String::new(),
                 };
             }
             let ws_rest = rest.trim_start();
             if let Some(after_bracket) = ws_rest.strip_prefix('[') {
                 if let Some(close) = after_bracket.find(']') {
                     if let Some(after_colon) = after_bracket[close + 1..].strip_prefix(':') {
-                        let owner = if keep_owner {
-                            after_bracket[..close].trim().to_string()
+                        let (owner, dropped_owner) = if keep_owner {
+                            (after_bracket[..close].trim().to_string(), String::new())
                         } else {
-                            String::new()
+                            (String::new(), after_bracket[..close].trim().to_string())
                         };
                         return TitleStatus {
                             state: Some(state),
                             owner,
                             clean: after_colon.trim().to_string(),
+                            dropped_owner,
                         };
                     }
                 }
@@ -1235,24 +1239,21 @@ pub fn parse_title_status(title: &str) -> TitleStatus {
         }
     }
 
+    // Only the dated form `Done (date):` is accepted without a bracket owner.
+    // Any other title that starts with `Done` is left unstarted and reported.
     if let Some(rest) = trimmed.strip_prefix("Done") {
-        let boundary = rest
-            .chars()
-            .next()
-            .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(true);
-        if boundary {
-            let mut s = rest.trim_start();
-            if let Some(after_paren) = s.strip_prefix('(') {
-                if let Some(close) = after_paren.find(')') {
-                    s = after_paren[close + 1..].trim_start();
-                }
+        let mut s = rest.trim_start();
+        if let Some(after_paren) = s.strip_prefix('(') {
+            if let Some(close) = after_paren.find(')') {
+                s = after_paren[close + 1..].trim_start();
             }
-            s = s.strip_prefix(':').unwrap_or(s).trim();
+        }
+        if let Some(after_colon) = s.strip_prefix(':') {
             return TitleStatus {
                 state: Some(NodeState::Done),
                 owner: String::new(),
-                clean: s.to_string(),
+                clean: after_colon.trim().to_string(),
+                dropped_owner: String::new(),
             };
         }
     }
@@ -1261,7 +1262,18 @@ pub fn parse_title_status(title: &str) -> TitleStatus {
         state: None,
         owner: String::new(),
         clean: trimmed.to_string(),
+        dropped_owner: String::new(),
     }
+}
+
+fn undocumented_done_problem(id: &str, title: &str) -> Option<String> {
+    let rest = title.trim_start().strip_prefix("Done")?;
+    let boundary = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    boundary.then(|| {
+        format!(
+            "UNRECOGNISED STATUS PREFIX: {id} title starts with `Done` but is not `Done:`; left unstarted"
+        )
+    })
 }
 
 pub fn short_label(title: &str) -> String {
@@ -1663,6 +1675,15 @@ pub fn build_plan_state(markdown: &str, title_override: &str) -> PlanGraphState 
     let mut meta_by_id: HashMap<String, TitleStatus> = HashMap::new();
     for r in &unique_rows {
         let meta = parse_title_status(&r.title);
+        if meta.state.is_none() {
+            problems.extend(undocumented_done_problem(&r.id, &r.title));
+        }
+        if !meta.dropped_owner.is_empty() {
+            problems.push(format!(
+                "STALE OWNER: {} keeps owner [{}] on a Done/Verified row",
+                r.id, meta.dropped_owner
+            ));
+        }
         status_by_id.insert(r.id.clone(), meta.state.unwrap_or(NodeState::Unstarted));
         meta_by_id.insert(r.id.clone(), meta);
     }
@@ -1809,6 +1830,7 @@ pub fn build_plan_state(markdown: &str, title_override: &str) -> PlanGraphState 
             let state = status_by_id[&r.id];
             let valid_needs = valid_needs_of(r);
             let ready = state == NodeState::Unstarted
+                && r.needs.iter().all(|n| row_by_id.contains_key(n))
                 && valid_needs
                     .iter()
                     .all(|n| status_by_id[n] == NodeState::Done);
@@ -1912,6 +1934,16 @@ pub fn build_plan_state(markdown: &str, title_override: &str) -> PlanGraphState 
 
         for s in list {
             let meta = parse_title_status(&s.title);
+            let sub_label = format!("{parent_id}/{}", s.id);
+            if meta.state.is_none() {
+                problems.extend(undocumented_done_problem(&sub_label, &s.title));
+            }
+            if !meta.dropped_owner.is_empty() {
+                problems.push(format!(
+                    "STALE OWNER: {sub_label} keeps owner [{}] on a Done/Verified row",
+                    meta.dropped_owner
+                ));
+            }
             sub_state.insert(s.id.as_str(), meta.state.unwrap_or(NodeState::Unstarted));
             sub_meta.insert(s.id.as_str(), meta);
         }
@@ -2009,6 +2041,7 @@ pub fn build_plan_state(markdown: &str, title_override: &str) -> PlanGraphState 
                 ));
             }
             let ready = st == NodeState::Unstarted
+                && s.needs.iter().all(|need| sub_ids.contains(need.as_str()))
                 && valid_needs
                     .iter()
                     .all(|need| sub_state[need.as_str()] == NodeState::Done);
@@ -2706,5 +2739,81 @@ Bad timestamp should be flagged.
         );
         assert_eq!(eval.status_updates[1].timestamp, None);
         assert_eq!(eval.status_updates[1].state, Some(NodeState::Blocked));
+    }
+
+    #[test]
+    fn done_word_without_documented_prefix_is_not_done() {
+        let undocumented = parse_title_status("Done with the parser rewrite");
+        assert_eq!(undocumented.state, None);
+        assert_eq!(undocumented.clean, "Done with the parser rewrite");
+        assert_eq!(
+            parse_title_status("Done-detection for the importer").state,
+            None
+        );
+
+        let md = r#"# Done Words
+
+## Items by level
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| 0 | P0-01 | Done with the parser rewrite | S | no | none | a.rs |
+| 1 | P0-02 | Next task | S | no | P0-01 | b.rs |
+"#;
+        let s = build_plan_state(md, "");
+        let first = s.nodes.iter().find(|n| n.id == "P0-01").unwrap();
+        assert_eq!(first.state, NodeState::Unstarted);
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.starts_with("UNRECOGNISED STATUS PREFIX: P0-01")));
+
+        // A longer word that begins with the same letters is an ordinary title.
+        let other = build_plan_state(&md.replace("Done with", "Donegal"), "");
+        assert_eq!(other.problems, Vec::<String>::new());
+
+        // The dated form still reads as Done.
+        let dated = parse_title_status("Done (2026-11-28): Dated task");
+        assert_eq!(dated.state, Some(NodeState::Done));
+        assert_eq!(dated.clean, "Dated task");
+    }
+
+    #[test]
+    fn stale_owner_on_done_or_verified_is_reported() {
+        let md = r#"# Owners
+
+## Items by level
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| 0 | P0-01 | Done [alice]: Base | S | no | none | a.rs |
+| 1 | P0-02 | Verified [bob]: Next | S | no | P0-01 | b.rs |
+| 2 | P0-03 | Active [carol]: Live | S | no | P0-02 | c.rs |
+"#;
+        let s = build_plan_state(md, "");
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.starts_with("STALE OWNER: P0-01")));
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.starts_with("STALE OWNER: P0-02")));
+        assert!(!s.problems.iter().any(|p| p.contains("P0-03")));
+    }
+
+    #[test]
+    fn task_with_unknown_need_is_not_ready() {
+        let md = r#"# Unknown Need
+
+## Items by level
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| 0 | P0-01 | Typo target | S | no | P0-99 | a.rs |
+"#;
+        let s = build_plan_state(md, "");
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.contains("UNKNOWN NEED: P0-01 needs unknown id P0-99")));
+        assert!(!s.nodes[0].ready);
     }
 }
