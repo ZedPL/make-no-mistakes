@@ -192,4 +192,4 @@ cargo test
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + No Claude License (MITNC-1.0)](LICENSE).
