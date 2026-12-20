@@ -1355,43 +1355,90 @@ pub fn parse_phases(markdown: &str) -> Vec<PhaseDef> {
     phases
 }
 
-pub fn parse_plan(markdown: &str) -> Vec<PlanRow> {
+fn is_table_separator(line: &str) -> bool {
+    line.contains('|')
+        && line.contains('-')
+        && line
+            .chars()
+            .all(|c| matches!(c, '-' | ':' | '|') || c.is_whitespace())
+}
+
+/// Parses `## Items by level`. A malformed row of the items table is returned as
+/// a problem with its line number, so it cannot vanish or be misread silently.
+pub fn parse_plan(markdown: &str) -> (Vec<PlanRow>, Vec<String>) {
     let normalized = markdown.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let start = lines
         .iter()
         .position(|l| l.starts_with("## Items by level"));
     let Some(start) = start else {
-        return Vec::new();
+        let problem =
+            "NO ITEMS TABLE: no `## Items by level` heading found, so the plan has no macro items"
+                .to_string();
+        return (Vec::new(), vec![problem]);
     };
     let mut rows = Vec::new();
+    let mut problems = Vec::new();
     let mut has_neg_col = false;
-    let mut seen_header = false;
-    for &line in &lines[start + 1..] {
+    let mut items_table = false; // the latest header is the items table's
+    let mut adjacent = false; // no blank line since the latest row
+    for (idx, &line) in lines.iter().enumerate().skip(start + 1) {
         if line.starts_with("## ") {
             break;
         }
-        if !line.starts_with('|') {
+        let lineno = idx + 1;
+        if is_table_separator(line) {
             continue;
         }
+        if !line.starts_with('|') {
+            adjacent &= !line.trim().is_empty() && !line.starts_with('#');
+            if items_table && adjacent && split_unescaped_pipes(line).len() > 1 {
+                problems.push(format!(
+                    "TABLE ROW MISSING LEADING PIPE: line {lineno} does not start with `|`; row skipped"
+                ));
+            }
+            continue;
+        }
+        adjacent = true;
         let p = split_unescaped_pipes(line);
         let n = p.len();
+        let first_cell = p[1].trim();
+        let complete = p[n - 1].trim().is_empty();
+        let cells = if complete { n - 2 } else { n - 1 };
+        let names_level = first_cell.eq_ignore_ascii_case("level");
+        let is_header = names_level
+            || (first_cell.parse::<i32>().is_err()
+                && lines.get(idx + 1).is_some_and(|l| is_table_separator(l)));
+        if is_header {
+            items_table = names_level && cells >= 7;
+            if cells >= 7 {
+                has_neg_col = cells >= 8 && is_negative_control_header(&p[cells]);
+            }
+            continue;
+        }
+        if items_table {
+            let expected = if has_neg_col { 8 } else { 7 };
+            let skipped = if n < 9 { "; row skipped" } else { "" };
+            if !complete {
+                problems.push(format!(
+                    "TABLE ROW MISSING TRAILING PIPE: line {lineno} does not end with `|`{skipped}"
+                ));
+            }
+            if cells != expected {
+                problems.push(format!(
+                    "TABLE ROW WIDTH: line {lineno} has {cells} cells, expected {expected}{skipped}"
+                ));
+            }
+        }
         if n < 9 {
             continue;
         }
-        let first_cell = p[1].trim();
-        if !seen_header
-            && !first_cell.bytes().all(|b| b == b'-')
-            && !(!first_cell.is_empty() && first_cell.bytes().all(|b| b.is_ascii_digit()))
-        {
-            seen_header = true;
-            has_neg_col = n >= 10 && is_negative_control_header(&p[n - 2]);
-            continue;
-        }
-        if first_cell.is_empty() {
-            continue;
-        }
         let Ok(level) = first_cell.parse::<i32>() else {
+            if items_table {
+                problems.push(format!(
+                    "TABLE ROW LEVEL: line {lineno} has level `{first_cell}`, not an integer; row skipped"
+                ));
+            }
             continue;
         };
         let use_neg = has_neg_col && n >= 10;
@@ -1413,7 +1460,10 @@ pub fn parse_plan(markdown: &str) -> Vec<PlanRow> {
             },
         });
     }
-    rows
+    if rows.is_empty() && problems.is_empty() {
+        problems.push("NO ITEMS TABLE: no item rows found under `## Items by level`".to_string());
+    }
+    (rows, problems)
 }
 
 pub fn parse_sub_plan(markdown: &str) -> Vec<SubPlanRow> {
@@ -1630,11 +1680,11 @@ pub fn build_plan_state(markdown: &str, title_override: &str) -> PlanGraphState 
     let status_html = status_markdown.as_deref().map(render_status_markdown);
     let declared_phases = parse_phases(markdown);
     let declared_gates = parse_gate_nodes(markdown);
-    let plan_rows = parse_plan(markdown);
+    let (plan_rows, table_problems) = parse_plan(markdown);
     let sub_rows = parse_sub_plan(markdown);
     let completion_entries = parse_completion_log(markdown);
     let task_status_entries = parse_task_status_log(markdown);
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems: Vec<String> = table_problems;
 
     let mut phase_name_by_id: HashMap<String, String> = HashMap::new();
     let mut declared_order: Vec<String> = Vec::new();
@@ -2706,5 +2756,112 @@ Bad timestamp should be flagged.
         );
         assert_eq!(eval.status_updates[1].timestamp, None);
         assert_eq!(eval.status_updates[1].state, Some(NodeState::Blocked));
+    }
+
+    #[test]
+    fn reports_missing_items_table() {
+        let empty = build_plan_state("", "");
+        assert!(empty.problems.iter().any(|p| p.contains("NO ITEMS TABLE")));
+
+        let wrong_case = build_plan_state(
+            "## Items By Level\n| Level | Id | Title | Size | Hard | Needs | Files |\n|---|---|---|---|---|---|---|\n| 0 | P0-01 | T | S | no | none | a.rs |\n",
+            "",
+        );
+        assert!(wrong_case.nodes.is_empty());
+        assert!(wrong_case
+            .problems
+            .iter()
+            .any(|p| p.contains("NO ITEMS TABLE")));
+
+        let heading_only = build_plan_state("## Items by level\n", "");
+        assert!(heading_only
+            .problems
+            .iter()
+            .any(|p| p.contains("NO ITEMS TABLE")));
+    }
+
+    #[test]
+    fn other_tables_in_the_items_section_are_not_item_rows() {
+        let md = r#"# Other Tables
+
+## Items by level
+| Size | Meaning |
+|:--|:--|
+| S | small |
+
+| Level | Id | Title | Size | Hard | Needs | Files | Negative control |
+|:--|---|---|---|---|---|---|---|
+| 0 | P0-01 | Base | S | no | none | a.rs | none |
+### Linux | macOS
+
+Prose with a `a|b` pipe.
+
+| Log level | Owner | Role | Team | Shift | Site | Notes |
+|---|---|---|---|---|---|---|
+| Mon | Alice | Lead | Core | AM | HQ | Review |
+
+| Who | Role |
+|---|---|
+| 1 | lead |
+"#;
+        let s = build_plan_state(md, "");
+        assert_eq!(s.problems, Vec::<String>::new());
+        assert_eq!(s.nodes.len(), 1);
+
+        // A separator without outer pipes is still a separator.
+        let md = "## Items by level\n| Level | Id | Title | Size | Hard | Needs | Files |\n---|---|---|---|---|---|---\n| +0 | P0-01 | Done: Base | S | no | none | a.rs |\n";
+        let s = build_plan_state(md, "");
+        assert_eq!(s.problems, Vec::<String>::new());
+        assert_eq!(s.nodes.len(), 1);
+    }
+
+    #[test]
+    fn reports_table_rows_the_reader_skips() {
+        let md = r#"# Skipped Rows
+
+## Items by level
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| TBD | P0-01 | Level not an integer | S | no | none | a.rs |
+| 0 | P0-02 | Missing trailing pipe | S | no | none | b.rs
+| 0 | P0-03 | Extra cells | S | no | none | c.rs | extra | more |
+| 0 | P0-04 | Escaped \| pipe in title | S | no | none | d.rs |
+| 0 | P0-05 | Good row | S | no | none | e.rs |
+| - | P0-06 | Dash level | S | no | none | f.rs |
+0 | P0-07 | No outer pipes | S | no | none | g.rs
+
+| Level 1 | P0-08 | After a blank line | S | no | none | h.rs |
+"#;
+        let s = build_plan_state(md, "");
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.starts_with("TABLE ROW LEVEL: line 6 ")));
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.starts_with("TABLE ROW MISSING TRAILING PIPE: line 7")));
+        assert!(s
+            .problems
+            .iter()
+            .any(|p| p.starts_with("TABLE ROW WIDTH: line 8 has 9 cells, expected 7")));
+        for expected in [
+            "TABLE ROW LEVEL: line 11 ",
+            "TABLE ROW MISSING LEADING PIPE: line 12 ",
+            "TABLE ROW LEVEL: line 14 ",
+        ] {
+            assert!(
+                s.problems.iter().any(|p| p.starts_with(expected)),
+                "{expected}"
+            );
+        }
+        // Too wide is reported, but the row stays in the graph.
+        assert!(s.nodes.iter().any(|n| n.id == "P0-03"));
+        // An escaped pipe is part of the title, not an extra column.
+        assert!(!s.problems.iter().any(|p| p.contains("line 9")));
+        let escaped = s.nodes.iter().find(|n| n.id == "P0-04").unwrap();
+        assert_eq!(escaped.title, "Escaped | pipe in title");
+        assert!(s.nodes.iter().any(|n| n.id == "P0-05"));
+        assert!(!s.nodes.iter().any(|n| n.id == "P0-01" || n.id == "P0-02"));
     }
 }
